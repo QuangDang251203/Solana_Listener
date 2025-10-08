@@ -1,58 +1,70 @@
 package main
 
 import (
-	"context"
-	"fmt"
-	"log"
-	"net/http"
+	"SolanaListener/config"
+	"SolanaListener/internal/repo"
+	"SolanaListener/internal/rpc"
+	"SolanaListener/log"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
-
-	"SolanaListener/internal/server"
 )
 
-func gracefulShutdown(apiServer *http.Server, done chan bool) {
-	// Create context that listens for the interrupt signal from the OS.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	// Listen for the interrupt signal.
-	<-ctx.Done()
-
-	log.Println("shutting down gracefully, press Ctrl+C again to force")
-	stop() // Allow Ctrl+C to force shutdown
-
-	// The context is used to inform the server it has 5 seconds to finish
-	// the request it is currently handling
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := apiServer.Shutdown(ctx); err != nil {
-		log.Printf("Server forced to shutdown with error: %v", err)
-	}
-
-	log.Println("Server exiting")
-
-	// Notify the main goroutine that the shutdown is complete
-	done <- true
-}
-
 func main() {
+	logger := log.NewLogger()
+	defer logger.Sync()
+	logger.Info("API started")
+	cfg := config.LoadConfig()
+	logger.Info("Connecting to DB: " + cfg.DBName + cfg.DBHost)
+	repo, err := repo.NewSolanaRepositoryWithConfig(cfg)
+	if err != nil {
+		logger.Error("NewSolanaRepository error: " + err.Error())
+		os.Exit(1)
 
-	server := server.NewServer()
-
-	// Create a done channel to signal when the shutdown is complete
-	done := make(chan bool, 1)
-
-	// Run graceful shutdown in a separate goroutine
-	go gracefulShutdown(server, done)
-
-	err := server.ListenAndServe()
-	if err != nil && err != http.ErrServerClosed {
-		panic(fmt.Sprintf("http server error: %s", err))
+	}
+	logger.Info("Connected to DB")
+	client := rpc.NewRPCClient(cfg.AlchemyWSURL, repo, logger)
+	logger.Info("Using WebSocket URL: " + cfg.AlchemyWSURL)
+	if err := client.EnsureConnected(); err != nil {
+		logger.Error("Connect to repo, websocket, logger error: " + err.Error())
+		os.Exit(1)
+	}
+	logger.Info("Connected to repo, websocket, logger")
+	go client.ReadLoop()
+	if pub := os.Getenv("WATCH_ACCOUNT_PUBKEY"); pub != "" {
+		if err := client.SubscribeAccount(pub, "finalized", "base64"); err != nil {
+			logger.Error("Subscribe Account error : " + err.Error())
+		}
+		logger.Info("pubkey: " + pub)
+	}
+	if prog := os.Getenv("WATCH_PROGRAM_ID"); prog != "" {
+		if err := client.SubscribeProgram(prog, "finalized", "base64"); err != nil {
+			logger.Error("SubscribeProgram error: " + err.Error())
+		}
+		logger.Info("ProgramId " + prog)
+	}
+	if lf := os.Getenv("WATCH_LOGS_FILTER"); lf != "" {
+		if err := client.SubscribeLogs(lf, "finalized"); err != nil {
+			logger.Error("SubscribeLogs error: " + err.Error())
+		}
 	}
 
-	// Wait for the graceful shutdown to complete
-	<-done
-	log.Println("Graceful shutdown complete.")
+	if sig := os.Getenv("WATCH_SIGNATURE"); sig != "" {
+		if err := client.SubscribeSignature(sig, "finalized"); err != nil {
+			logger.Error("SubscribeSignature error: " + err.Error())
+		}
+		logger.Info("Signature" + sig)
+	}
+	// Always subscribe slot for head updates (optional)
+	if err := client.SubscribeSlot(); err != nil {
+		logger.Error("SubscribeSlot error: " + err.Error())
+	}
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	<-stop
+
+	logger.Info("Shutting down listener....")
+	client.Close()
+	time.Sleep(15 * time.Second)
 }
